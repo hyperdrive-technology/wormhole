@@ -24,7 +24,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 26.13.0
+          node-version: 26.14.0
           cache: pnpm
 
       # @wormhole/sdk comes from GitHub (see README "Getting @wormhole/sdk"); the lockfile
