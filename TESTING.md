@@ -39,7 +39,7 @@ posts as `ci/local`. `pnpm install` runs only when `node_modules` is missing or 
 | `packages/<p>/**`, `apps/<p>/**` | typecheck + test of `<p>` and every package that depends on it (graph read from the `workspace:` deps in each `package.json`) |
 | `packages/contract/schemas/**` | also schema-sync (when `HYPERDRIVE_CORE_DIR` is set) |
 | `templates/importer/**` | typecheck + test of `@wormhole/sdk` (its configs include the template), verify-template |
-| `fixtures/**` | `@wormhole/iec61131-upgrade` and its dependents |
+| `fixtures/**` | `@wormhole/iec61131-upgrade`, `@wormhole/migrate` (both read `fixtures/legacy`) and their dependents |
 | `scripts/verify-template.sh` | verify-template |
 | `scripts/**`, `.githooks/**` | dev-check self-tests |
 | top-level `*.md`, `docs/**`, `LICENSE`, `.gitignore`, CODEOWNERS/dependabot/actionlint config | nothing |

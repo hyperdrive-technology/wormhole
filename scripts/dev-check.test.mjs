@@ -4,7 +4,7 @@
 // CI step).
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -13,8 +13,10 @@ import {
   REPO_ROOT,
   RULES,
   STEPS,
+  certification,
   changedFiles,
   classify,
+  isEntryPoint,
   loadWorkspace,
   parseArgs,
   passedCount,
@@ -93,7 +95,8 @@ describe('classify', () => {
     ['packages/contract/schemas/hyperdrive.importer-result.v1.schema.json', 'owned', ['typecheck', 'test', 'schema-sync'], ALL],
     ['packages/sdk/package.json', 'owned', ['typecheck', 'test'], ['@wormhole/iec61131-upgrade', '@wormhole/sdk', '@wormhole/service', '@wormhole/ui']],
     ['templates/importer/src/index.ts', 'owned', ['typecheck', 'test', 'verify-template'], ['@wormhole/sdk']],
-    ['fixtures/legacy/il-legacy.st', 'owned', ['typecheck', 'test'], ['@wormhole/iec61131-upgrade', '@wormhole/service', '@wormhole/ui']],
+    // migrate's upgrade.test.ts reads fixtures/legacy too (GPT review of #28: it was missed).
+    ['fixtures/legacy/il-legacy.st', 'owned', ['typecheck', 'test'], ['@wormhole/iec61131-upgrade', '@wormhole/migrate', '@wormhole/sdk', '@wormhole/service', '@wormhole/ui']],
     ['scripts/verify-template.sh', 'owned', ['verify-template'], []],
     ['scripts/dev-check.mjs', 'owned', ['dev-check-selftest'], []],
     ['.githooks/pre-push', 'owned', ['dev-check-selftest'], []],
@@ -341,6 +344,24 @@ describe('dev-check full ⇔ ci.yml (one source of truth)', () => {
   });
 });
 
+describe('certification', () => {
+  const clean = { startHead: 'a', startStatus: '', endHead: 'a', endStatus: '' };
+  it('a still, clean tree is certified at its HEAD', () => {
+    assert.deepEqual(certification(clean), { head: 'a', dirty: false, changedDuringRun: false });
+  });
+  it('a commit during the run is not certified (GPT review of #28)', () => {
+    assert.deepEqual(certification({ ...clean, endHead: 'b' }), { head: 'a', dirty: true, changedDuringRun: true });
+  });
+  it('an edit during the run is not certified, even if it is committed or reverted to clean', () => {
+    assert.equal(certification({ ...clean, endStatus: ' M x\n' }).dirty, true);
+    assert.equal(certification({ ...clean, startStatus: ' M x\n' }).changedDuringRun, true);
+  });
+  it('a dirty start or an unreadable status is dirty', () => {
+    assert.equal(certification({ ...clean, startStatus: ' M x\n', endStatus: ' M x\n' }).dirty, true);
+    assert.equal(certification({ ...clean, startStatus: null, endStatus: null }).dirty, true);
+  });
+});
+
 describe('entry points', () => {
   it('--list runs nothing and exits 0; a bad argument exits 2', () => {
     const list = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts/dev-check.mjs'), 'push', '--list', '--base', 'HEAD'], { encoding: 'utf8' });
@@ -348,6 +369,29 @@ describe('entry points', () => {
     assert.match(list.stdout, /^dev-check push/);
     const bad = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts/dev-check.mjs'), '--nope'], { encoding: 'utf8' });
     assert.equal(bad.status, 2);
+  });
+  it('runs when invoked through a symlinked path (it used to exit 0 without running)', () => {
+    // macOS /tmp is a symlink to /private/tmp; Node loads the module by its real path while
+    // argv[1] keeps the symlink. Before the fix main() never ran and a bad argument exited 0.
+    const dir = mkdtempSync(join(tmpdir(), 'dev-check-link-'));
+    try {
+      const link = join(dir, 'scripts');
+      symlinkSync(join(REPO_ROOT, 'scripts'), link);
+      const bad = spawnSync(process.execPath, [join(link, 'dev-check.mjs'), '--nope'], { encoding: 'utf8' });
+      assert.equal(bad.status, 2, bad.stdout + bad.stderr);
+      const list = spawnSync(join(link, 'dev-check.sh'), ['push', '--list', '--base', 'HEAD'], { encoding: 'utf8' });
+      assert.equal(list.status, 0, list.stderr);
+      assert.match(list.stdout, /^dev-check push/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it('isEntryPoint compares canonical paths', () => {
+    const self = join(REPO_ROOT, 'scripts/dev-check.mjs');
+    const url = new URL(`file://${self}`).href;
+    assert.equal(isEntryPoint(url, self), true);
+    assert.equal(isEntryPoint(url, join(REPO_ROOT, 'scripts/dev-check.test.mjs')), false);
+    assert.equal(isEntryPoint(url, undefined), false);
   });
   it('the pre-push hook can be skipped for checkpoints', () => {
     const r = spawnSync(join(REPO_ROOT, '.githooks/pre-push'), [], { encoding: 'utf8', env: { ...process.env, HYPERDRIVE_SKIP_HOOKS: '1' }, cwd: REPO_ROOT });

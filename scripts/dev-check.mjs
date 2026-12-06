@@ -32,9 +32,9 @@
  * shape with holodeck-sdk/scripts/dev-check.mjs (keep the two runners in step).
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 export const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 export const MODES = ['fast', 'push', 'full'];
@@ -84,8 +84,10 @@ export const RULES = [
   // The template's tests and types run inside @wormhole/sdk (its vitest.config/tsconfig include
   // them); the packed-SDK check installs it out of repo.
   { pattern: /^templates\/importer\//, packages: ['@wormhole/sdk'], select: ['verify-template'], why: 'importer template' },
-  // fixtures/legacy is read by iec61131-upgrade's conformance test (and the compile gate).
-  { pattern: /^fixtures\//, packages: ['@wormhole/iec61131-upgrade'], withDependents: true, why: 'legacy fixtures' },
+  // fixtures/legacy is read by iec61131-upgrade's conformance test, by migrate's upgrade.test.ts
+  // (packages/migrate/src/upgrade.test.ts reads tier-a-legacy.plc and il-legacy.st) and by the
+  // compile gate.
+  { pattern: /^fixtures\//, packages: ['@wormhole/iec61131-upgrade', '@wormhole/migrate'], withDependents: true, why: 'legacy fixtures' },
   { pattern: /^scripts\/verify-template\.sh$/, select: ['verify-template'], why: 'packed-template check' },
   { pattern: /^(scripts|\.githooks)\//, select: ['dev-check-selftest'], why: 'dev tooling' },
   { pattern: /^[^/]+\.md$/, select: [], why: 'top-level Markdown' },
@@ -320,6 +322,45 @@ function runStep(step) {
   });
 }
 
+/**
+ * What .dev-check/last.json may certify. The tree is sampled before the first step and again
+ * after the last: if HEAD or `git status --porcelain` moved during the run (a commit, checkout
+ * or edit while checks ran), the steps tested more than one tree, so the record is marked dirty
+ * (ci-local-status.sh refuses dirty records) and names the HEAD the run started on.
+ * @returns {{ head: string | null, dirty: boolean, changedDuringRun: boolean }}
+ */
+export function certification({ startHead, startStatus, endHead, endStatus }) {
+  const changedDuringRun = startHead !== endHead || startStatus !== endStatus;
+  return {
+    head: startHead,
+    dirty: changedDuringRun || startStatus === null || startStatus.trim() !== '',
+    changedDuringRun,
+  };
+}
+
+/** HEAD sha and porcelain status now (null when git can't say). */
+function treeState() {
+  return { head: git(['rev-parse', 'HEAD'])?.trim() ?? null, status: git(['status', '--porcelain']) };
+}
+
+/**
+ * True when this module is the process entry point. `import.meta.url` is the real path (Node
+ * resolves symlinks when loading), while process.argv[1] keeps symlink components — e.g. macOS
+ * /tmp → /private/tmp — so both sides are canonicalised before comparing. Comparing raw paths
+ * made a run through a symlinked path skip main() and exit 0 without checking anything.
+ */
+export function isEntryPoint(moduleUrl, argv1) {
+  if (!argv1) return false;
+  const real = (p) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  return real(fileURLToPath(moduleUrl)) === real(argv1);
+}
+
 function writeLast(record) {
   const dir = join(REPO_ROOT, '.dev-check');
   mkdirSync(dir, { recursive: true });
@@ -339,6 +380,7 @@ async function main() {
     return 0;
   }
   const started = performance.now();
+  const before = treeState();
   const { base, changed } = changedFiles(args.base);
   const coreDir = process.env.HYPERDRIVE_CORE_DIR || undefined;
   const p = plan({ mode: args.mode, changed, install: installReason(), coreDir });
@@ -366,12 +408,16 @@ async function main() {
   const note = p.nothingChanged ? `nothing changed vs ${base.slice(0, 12)}` : 'nothing selected (inert files only)';
   const summary = summaryLine(p.mode, results, seconds, note);
   const pass = results.every((r) => r.result === 'pass');
+  const after = treeState();
+  const cert = certification({ startHead: before.head, startStatus: before.status, endHead: after.head, endStatus: after.status });
+  if (cert.changedDuringRun) console.log('\n  warning: HEAD or the working tree changed during the run; .dev-check/last.json is marked dirty (re-run on a still tree to certify it)');
   writeLast({
     mode: p.mode,
     requested: p.requested,
     result: pass ? 'PASS' : 'FAIL',
-    head: git(['rev-parse', 'HEAD'])?.trim() ?? null,
-    dirty: (git(['status', '--porcelain']) ?? 'unknown').trim() !== '',
+    head: cert.head,
+    dirty: cert.dirty,
+    changedDuringRun: cert.changedDuringRun,
     base,
     seconds: Number(seconds.toFixed(1)),
     steps: results,
@@ -381,6 +427,6 @@ async function main() {
   return pass ? 0 : 1;
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+if (isEntryPoint(import.meta.url, process.argv[1])) {
   process.exitCode = await main();
 }
